@@ -24,7 +24,7 @@ import {
 const VERIFY_COMMAND = "/verify";
 const MEMBER_ROLE_NAME = "Member";
 
-let memberRoleId: CommunityRoleGuid | undefined;
+const pendingMembers = new Set<UserGuid>();
 
 export function initializeVerification(_state: RootBotStartState): void {
   rootServer.community.communities.on(CommunityEvent.CommunityJoined, onMemberJoined);
@@ -32,18 +32,13 @@ export function initializeVerification(_state: RootBotStartState): void {
 }
 
 async function getMemberRoleId(): Promise<CommunityRoleGuid | undefined> {
-  if (memberRoleId) return memberRoleId;
-
   const roles: CommunityRole[] = await rootServer.community.communityRoles.list();
-  const match = roles.find((r) => r.name === MEMBER_ROLE_NAME);
-
-  if (match) {
-    memberRoleId = match.id;
-  } else {
-    console.error(`Role "${MEMBER_ROLE_NAME}" not found — create it in your community settings first`);
+  const matches = roles.filter((role) => role.name === MEMBER_ROLE_NAME);
+  if (matches.length !== 1) {
+    console.error(`Expected one role named "${MEMBER_ROLE_NAME}"`);
+    return;
   }
-
-  return memberRoleId;
+  return matches[0].id;
 }
 
 async function onMemberJoined(evt: CommunityJoinedEvent): Promise<void> {
@@ -53,15 +48,11 @@ async function onMemberJoined(evt: CommunityJoinedEvent): Promise<void> {
     const community: Community = await rootServer.community.communities.get();
     if (!community.defaultChannelId) return;
 
-    const memberRequest: CommunityMemberGetRequest = { userId: evt.userId };
-    const member: CommunityMember = await rootServer.community.communityMembers.get(memberRequest);
-
     const messageRequest: ChannelMessageCreateRequest = {
       channelId: community.defaultChannelId,
       content:
-        `Welcome, [@${member.nickname}](root://user/${evt.userId})! ` +
-        `This community requires verification before you can access all channels. ` +
-        `Type \`${VERIFY_COMMAND}\` here to confirm you're a real person and receive your Member role.`,
+        `Welcome, [@new member](root://user/${evt.userId})! ` +
+        `Type \`${VERIFY_COMMAND}\` here to request the Member role.`,
     };
 
     await rootServer.community.channelMessages.create(messageRequest);
@@ -71,10 +62,14 @@ async function onMemberJoined(evt: CommunityJoinedEvent): Promise<void> {
 }
 
 async function onMessage(evt: ChannelMessageCreatedEvent): Promise<void> {
+  if (evt.messageType === MessageType.System) return;
+  if (evt.messageContent?.trim().toLowerCase() !== VERIFY_COMMAND) return;
+  if (RootGuidConverter.toRootGuidType(evt.userId) !== RootGuidType.Person) return;
+  if (pendingMembers.has(evt.userId)) return;
+  pendingMembers.add(evt.userId);
   try {
-    if (evt.messageType === MessageType.System) return;
-    if (evt.messageContent?.trim().toLowerCase() !== VERIFY_COMMAND) return;
-    if (RootGuidConverter.toRootGuidType(evt.userId) !== RootGuidType.Person) return;
+    const community = await rootServer.community.communities.get();
+    if (evt.channelId !== community.defaultChannelId) return;
 
     const roleId = await getMemberRoleId();
     if (!roleId) return;
@@ -82,10 +77,16 @@ async function onMessage(evt: ChannelMessageCreatedEvent): Promise<void> {
     await assignMemberRole(evt.userId, evt.channelId, roleId);
   } catch (xcpt: unknown) {
     handleError(xcpt, "onMessage");
+  } finally {
+    pendingMembers.delete(evt.userId);
   }
 }
 
 async function assignMemberRole(userId: UserGuid, channelId: ChannelGuid, roleId: CommunityRoleGuid): Promise<void> {
+  const memberRequest: CommunityMemberGetRequest = { userId };
+  const member: CommunityMember = await rootServer.community.communityMembers.get(memberRequest);
+  if (member.communityRoleIds?.includes(roleId)) return;
+
   const roleRequest: CommunityMemberRoleAddRequest = {
     communityRoleId: roleId,
     userIds: [userId],
@@ -93,13 +94,10 @@ async function assignMemberRole(userId: UserGuid, channelId: ChannelGuid, roleId
 
   await rootServer.community.communityMemberRoles.add(roleRequest);
 
-  const memberRequest: CommunityMemberGetRequest = { userId };
-  const member: CommunityMember = await rootServer.community.communityMembers.get(memberRequest);
-
   const messageRequest: ChannelMessageCreateRequest = {
     channelId,
     content:
-      `[@${member.nickname}](root://user/${userId}) has been verified and the **${MEMBER_ROLE_NAME}** role has been applied. Welcome to the community!`,
+      `[@member](root://user/${userId}) received the **${MEMBER_ROLE_NAME}** role. Welcome to the community!`,
   };
 
   await rootServer.community.channelMessages.create(messageRequest);
